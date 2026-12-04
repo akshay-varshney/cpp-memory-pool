@@ -1,8 +1,90 @@
-# cpp-memory-pool
+# C++ Memory Pool
 
-A header-only C++20 object pool for workloads with a known upper bound on live objects. For example, an order processor can reserve 10,000 slots at startup and explicitly handle overload when all slots are occupied.
+## Project overview
 
-[Implementation](include/object_pool.hpp) · [Validation tests](tests/test.cpp) · [Benchmark](bench/main.cpp) · [CI](.github/workflows/ci.yml)
+`cpp-memory-pool` is a header-only C++20 library for applications that repeatedly create and destroy objects of the same type. It reserves storage upfront and reuses that storage throughout the application’s lifetime.
+
+Consider an order book that processes millions of orders over a trading session but holds at most 10,000 live orders at once. A pool of 10,000 slots can serve the entire session. When an order leaves the book, its slot becomes available for the next order.
+
+The project explores three questions in low-latency C++ development.
+
+- **Allocation overhead** — How much work can we move from the request path to startup?
+- **Fragmentation** — How much memory do fixed-size slots save or waste?
+- **Cache locality** — When does reusing nearby memory help?
+
+The current implementation has a fixed capacity and supports one object type per pool. It is designed for single-threaded use. Applications must handle exhaustion explicitly.
+
+## Implementation
+
+[`ObjectPool<T>`](include/object_pool.hpp) stores a contiguous array of slots. Each slot contains a `std::optional<T>` and a pointer used to link available slots into a free list.
+
+1. **Initialize.** The pool allocates the array and links all slots. It constructs no instances of `T` at this stage.
+2. **Acquire.** `try_acquire()` removes the first free slot and constructs an object in place. If construction throws, the pool restores the slot and propagates the exception.
+3. **Use.** The caller receives a move-only handle called a lease. The object stays at the same address while the lease owns it.
+4. **Release.** Calling `reset()` or letting the lease go out of scope destroys the object and puts its slot at the front of the free list.
+
+Acquisition and release each require constant-time bookkeeping. The cost of constructing and destroying `T` depends on the type.
+
+### Example of slot reuse
+
+| Action | Slot 0 | Slot 1 | Next available slot |
+| --- | --- | --- | --- |
+| Initialize | Free | Free | 0 |
+| Acquire A | A | Free | 1 |
+| Acquire B | A | B | None |
+| Release A | Free | B | 0 |
+| Acquire C | C | B | None |
+
+C occupies the storage previously used by A. Any pointer borrowed from A expires when A is released.
+
+## How to use
+
+Add `include/` to your compiler’s header search path or link the CMake interface target `object_pool`. This example uses one slot to demonstrate exhaustion and recovery.
+
+```cpp
+#include "object_pool.hpp"
+#include <cassert>
+
+struct Order {
+    int id;
+    int price_ticks;
+};
+
+int main() {
+    pool::ObjectPool<Order> orders(1);
+
+    auto first = orders.try_acquire(Order{101, 9950});
+    if (!first) return 1;
+    first->price_ticks = 9960;
+
+    auto second = orders.try_acquire(Order{102, 9970});
+    assert(!second);  // The only slot is occupied.
+
+    first.reset();
+    second = orders.try_acquire(Order{102, 9970});
+    if (!second) return 1;
+
+    assert(second->id == 102);
+    // Scope exit returns the slot automatically.
+}
+```
+
+Save the example as `example.cpp` in the repository root and run it with a C++20 compiler.
+
+```sh
+c++ -std=c++20 -Iinclude example.cpp -o example
+./example
+```
+
+## Use cases
+
+| Workload | What occupies a slot | When the application releases it |
+| --- | --- | --- |
+| Limit order book | One resting order | Full execution or cancellation |
+| Market data processing | One decoded update | After the consumer processes it |
+| Simulation | One active entity | When the entity leaves the simulation |
+
+Size the pool for peak simultaneous demand. Decide what happens at capacity, such as applying backpressure or rejecting new work. For workloads with unpredictable growth, mixed allocation sizes or concurrent access, evaluate a general-purpose allocator or a suitable synchronized resource.
 
 ## Build and run
 
@@ -15,23 +97,6 @@ ctest --test-dir build --output-on-failure
 ./build/pool_bench
 ```
 
-## Using the pool
-
-Add the include directory to your compiler search path or link the CMake interface target `object_pool`.
-
-```cpp
-#include "object_pool.hpp"
-struct Order { int id; double price; };
-
-int main() {
-    pool::ObjectPool<Order> orders(1024);
-    auto order = orders.try_acquire(Order{7, 99.5});
-    if (!order) return 1; // exhausted
-    order->price = 100;
-    // Scope exit destroys the order and returns the slot.
-}
-```
-
 ## API
 
 | Operation | Result | Pool bookkeeping |
@@ -41,12 +106,6 @@ int main() {
 | `lease.reset()` | Destroy the object and return its slot | O(1) |
 | `available()`, `capacity()` | Free and total slot counts | O(1) |
 | `slot_bytes()` | Storage per slot including padding | Compile-time constant |
-
-## How reuse works
-
-Suppose a pool has three slots. Acquiring A and B consumes slots 0 and 1. Releasing A puts slot 0 at the front of the free list. The next acquisition constructs a fresh object in slot 0 while B stays at its original address. No live object moves. A pointer previously borrowed from A must be discarded.
-
-The implementation uses `std::optional<T>` to manage each object's lifetime and a separate next pointer to link free slots. A move-only lease returns its slot automatically, including during exception unwinding.
 
 ## Ownership and failure behavior
 
@@ -63,10 +122,12 @@ Contiguous storage favors sequential initial allocation. LIFO reuse may revisit 
 
 ## Reading benchmark results
 
-The benchmark compares the pool with `new/delete` and `std::pmr::unsynchronized_pool_resource`. It warms up each implementation, then times 2,000 batches of 256 acquisitions followed by releases. Percentiles describe batch averages in ns per pair. They cannot establish individual tail latency. Timing includes handle management, vector operations and a volatile pointer store. Repeat on an idle machine. PMR and new can grow while this pool has a hard limit.
+The [benchmark](bench/main.cpp) compares the pool with `new/delete` and `std::pmr::unsynchronized_pool_resource`. It warms up each implementation, then times 2,000 batches of 256 acquisitions followed by releases. Percentiles describe batch averages in ns per pair. They cannot establish individual tail latency. Timing includes handle management, vector operations and a volatile pointer store. Repeat on an idle machine. PMR and new can grow while this pool has a hard limit.
 
-## Validation and roadmap
+## Validation
 
-CTest runs release-safe checks including exhaustion, alignment, exception recovery, ownership transfer and 100,000 seeded operations. GitHub Actions runs GCC and Clang with address and undefined behavior sanitizers.
+[CTest](tests/test.cpp) runs release-safe checks including exhaustion, alignment, exception recovery, ownership transfer and 100,000 seeded operations. [GitHub Actions](.github/workflows/ci.yml) runs GCC and Clang with address and undefined behavior sanitizers.
+
+## Roadmap
 
 Next steps include variable-size classes, a PMR resource adapter with explicit alignment and fallback rules, concurrent variants, and individual latency and cache profiling. This typed pool cannot directly satisfy arbitrary contiguous STL allocation requests.
